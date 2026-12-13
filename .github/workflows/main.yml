@@ -1,0 +1,193 @@
+name: Build 库克远房老表 iOS App
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+env:
+  # Bundle ID 只支持 ASCII，用拼音；想换别的告诉我
+  APP_BUNDLE_ID: com.kuke.laobiao
+  APP_DISPLAY_NAME: 库克远房老表
+  LICENSE_PUBLIC_KEY_BYTES: "63, 40, 23, 9, 20, 147, 85, 51, 80, 86, 78, 169, 42, 238, 170, 83, 42, 76, 100, 162, 67, 177, 62, 74, 69, 112, 225, 81, 169, 198, 204, 45"
+  LICENSE_SALT: AirIPCC-License-v1
+
+jobs:
+  # ================================================================
+  # 外挂设计：patch 源码打在 patch.tar.gz 里，上传到你仓库根目录。
+  # 本 workflow 从仓库 checkout 该文件并解压，绕开 500KB 文件大小限制。
+  # ================================================================
+  build-rust:
+    # GitHub 于 2026-11-02 退役 macos-14 镜像，必须用 macos-15（arm64）
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - name: Checkout AirCard-iOS base
+        uses: actions/checkout@v4
+        with:
+          repository: Mak5er/AirCard-iOS
+          ref: main
+          path: base
+
+      - name: Checkout repo (patch.tar.gz)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Restore patch sources from tar.gz
+        run: |
+          test -f repo/patch.tar.gz || { echo "::error::仓库根目录缺少 patch.tar.gz，请把它上传到仓库根目录"; exit 1; }
+          tar xzf repo/patch.tar.gz
+          echo "patch 还原完成:"
+          find patch -type f | sort
+          test -f patch/inject_license.py || { echo "::error::patch 解压不完整"; exit 1; }
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Apply Rust extension patch
+        run: |
+          mkdir -p rust-core
+          cp -R base/rust-core/. rust-core/
+          PATCH_ROOT=. PATCH_SRC=patch/rust_ext python3 patch/apply_rust_patch.py
+
+      - name: Rebuild XCFramework
+        run: |
+          cp patch/rebuild_xcframework.sh ./rebuild.sh
+          chmod +x ./rebuild.sh
+          ./rebuild.sh
+
+      - name: Verify rebuilt framework exposes new symbols
+        run: |
+          LIB=$(find AirliftFFI.xcframework -name libairlift_ffi.a -type f | head -1)
+          echo "LIB=$LIB"
+          nm -gU "$LIB" 2>/dev/null | grep -E "al_read_device_info|al_exploit_install_ipcc" || \
+            echo "::warning::新符号未找到，主构建将使用原版 XCFramework"
+
+      - name: Upload rebuilt XCFramework
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirliftFFI-rebuilt
+          path: AirliftFFI.xcframework
+          if-no-files-found: warn
+          retention-days: 1
+
+  build:
+    needs: build-rust
+    runs-on: macos-15
+    steps:
+      - name: Checkout AirCard-iOS base
+        uses: actions/checkout@v4
+        with:
+          repository: Mak5er/AirCard-iOS
+          ref: main
+          path: base
+
+      - name: Checkout repo (patch.tar.gz)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Restore patch sources from tar.gz
+        run: |
+          test -f repo/patch.tar.gz || { echo "::error::仓库根目录缺少 patch.tar.gz，请把它上传到仓库根目录"; exit 1; }
+          tar xzf repo/patch.tar.gz
+          echo "patch 还原完成:"
+          find patch -type f | sort
+          test -f patch/inject_license.py || { echo "::error::patch 解压不完整"; exit 1; }
+      - name: Select Xcode
+        # 不要写死版本号：runner 预装的 Xcode 会随 GitHub 镜像更新而变化
+        run: |
+          XC=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Download rebuilt XCFramework (if available)
+        id: rustfw
+        if: needs.build-rust.result == 'success'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: AirliftFFI-rebuilt
+          path: rebuilt-fw
+
+      - name: Assemble project
+        run: |
+          # 把底座的 ios-app 放到工作根，注入脚本按 ios-app/ 路径操作
+          cp -R base/ios-app ./ios-app
+          cp -R base/rust-core ./rust-core 2>/dev/null || true
+          cp -R base/AirliftFFI.xcframework ./AirliftFFI.xcframework 2>/dev/null || true
+          cp base/build-ipa.sh ./build-ipa.sh 2>/dev/null || true
+          cp base/project.yml ./project.yml 2>/dev/null || true
+          # XcodeGen 会校验 project.yml 里的 AirCard-iOSTests target（sources: tests）
+          # 底座仓库确实有 tests/ 目录，必须一起拷过来，否则报 "missing source directory"
+          cp -R base/tests ./tests 2>/dev/null || true
+
+          # 若 Rust 重编成功，用重编的 XCFramework 覆盖原版
+          if [ -d rebuilt-fw/AirliftFFI.xcframework ]; then
+            echo "使用重编的 XCFramework（含新 FFI 符号）"
+            rm -rf AirliftFFI.xcframework
+            cp -R rebuilt-fw/AirliftFFI.xcframework ./AirliftFFI.xcframework
+          else
+            echo "重编 XCFramework 不可用，使用原版（读IMEI/装IPCC 降级为手输+injectFolder）"
+          fi
+
+          # patch 源码已由 Restore 步骤还原到 ./patch/
+          test -f patch/inject_license.py || { echo "::error::patch 还原失败"; exit 1; }
+          python3 patch/inject_license.py
+
+      - name: Generate Xcode project
+        # project.yml 在仓库根（base/project.yml 已拷到 ./project.yml），xcodegen 必须在根运行
+        run: xcodegen generate
+
+      - name: Build unsigned IPA
+        id: buildipa
+        run: |
+          chmod +x build-ipa.sh
+          # 把 xcodebuild 完整输出存到文件，便于失败时提取真正的第一条 error
+          set +e
+          ./build-ipa.sh 2>&1 | tee xcodebuild_full.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "BUILD_RC=$RC"
+          if [ "$RC" -ne 0 ]; then
+            echo "==================== FIRST ERRORS (for diagnosis) ===================="
+            grep -n -m 20 -E "error:|error \[|LD: |Undefined symbol|cannot find|No such module" xcodebuild_full.log || echo "no error line matched"
+            echo "======================================================================="
+          fi
+          exit "$RC"
+
+      - name: Upload build log (always, for diagnosis)
+        if: always()
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: xcodebuild-log
+          path: xcodebuild_full.log
+          retention-days: 3
+
+      - name: Locate IPA
+        id: ipa
+        run: |
+          IPA=$(find . -name "*.ipa" -type f | head -1)
+          echo "path=$IPA" >> $GITHUB_OUTPUT
+          test -n "$IPA"
+
+      - name: Rename IPA
+        # 产物文件名也换成品牌名（内部 Payload 不动，避免破坏签名结构）
+        run: |
+          SRC="${{ steps.ipa.outputs.path }}"
+          DIR=$(dirname "$SRC")
+          mv "$SRC" "$DIR/库克远房老表.ipa"
+          echo "path=$DIR/库克远房老表.ipa" >> $GITHUB_OUTPUT
+        id: renamed
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: 库克远房老表-IPA
+          path: ${{ steps.renamed.outputs.path }}
